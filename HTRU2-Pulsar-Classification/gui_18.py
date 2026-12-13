@@ -5,6 +5,7 @@ import math
 import pickle
 import random
 import threading
+import time
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -106,7 +107,7 @@ class PulsarClassifierApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("HTRU2 Pulsar Star Classifier — CAI3101")
-        self.root.resizable(False, False)
+        self.root.resizable(True, True)
 
         # Synchronize Tk internal DPI scaling with actual physical monitor DPI
         self.dpi = float(self.root.winfo_fpixels("1i"))
@@ -135,6 +136,12 @@ class PulsarClassifierApp:
         self.sliders: dict[str, tk.Scale] = {}
         self.z_badges: dict[str, tk.Label] = {}
         self._syncing_slider = False
+        self._slider_target_vals: dict[str, float] = {}
+        # Time until which a slider move is treated as a real user action (see _mark_slider_touched).
+        self._slider_touch_until: dict[str, float] = {}
+        # Last text we know each entry box holds, so key-releases that don't change it are ignored.
+        self._entry_text_cache: dict[str, str] = {}
+        self._type_predict_after_id: str | None = None
 
         self.history_records: list[dict] = []
         self.current_actual_label: int | None = None
@@ -487,7 +494,7 @@ class PulsarClassifierApp:
 
         tk.Label(
             sub_right,
-            text="Enter: Predict  •  Ctrl+R: Random  •  Drag Sliders: Live What-If  •  Esc: Clear",
+            text="Auto-Predict on Type & Sliders  •  Ctrl+R: Random  •  Esc: Clear",
             font=("Segoe UI", 7),
             fg="#93C5FD",
             bg="#133A63",
@@ -756,18 +763,18 @@ class PulsarClassifierApp:
 
         tk.Button(
             toolbar,
-            text="Predict Class",
+            text="Log & Ping",
             font=("Segoe UI", 8, "bold"),
-            bg="#133A63",
+            bg="#0F766E",
             fg="#FFFFFF",
-            activebackground="#0B2545",
+            activebackground="#115E59",
             activeforeground="#FFFFFF",
             relief="flat",
             bd=0,
-            padx=self._s(13),
+            padx=self._s(12),
             pady=self._s(5),
             cursor="hand2",
-            command=self.predict,
+            command=self.log_and_ping,
         ).pack(side="right")
 
         # Result & Explainability Banner
@@ -1016,6 +1023,9 @@ class PulsarClassifierApp:
             )
             slider.grid(row=row_base + 1, column=0, columnspan=3, sticky="ew", pady=(self._s(1), self._s(3)))
             self.sliders[key] = slider
+            for seq in ("<ButtonPress-1>", "<B1-Motion>", "<MouseWheel>", "<Button-4>", "<Button-5>",
+                        "<Left>", "<Right>", "<Up>", "<Down>", "<Prior>", "<Next>", "<Home>", "<End>"):
+                slider.bind(seq, lambda _e, k=key: self._mark_slider_touched(k), add="+")
 
     def _build_telemetry_panel(self, parent: tk.Frame) -> None:
         # Card 1: Reconstructed Signal Waveforms
@@ -2620,12 +2630,27 @@ class PulsarClassifierApp:
             )
             self.predict()
 
+    def _mark_slider_touched(self, key: str) -> None:
+        """Called by mouse/keyboard bindings on a slider: the next slider callback is a real user move."""
+        self._slider_touch_until[key] = time.monotonic() + 0.35
+
     def _on_slider_moved(self, key: str, val_str: str) -> None:
         if self._syncing_slider:
             return
+        # Tk fires a Scale's command asynchronously (at idle) even when the value was changed from code
+        # (slider.set() in _update_single_field_visuals). By then _syncing_slider is already False, so
+        # those programmatic callbacks used to look like user moves and overwrote the real sample source
+        # ("Preset Pulsar Sample", "HTRU_2.csv Row #...", ...) with "What-If Slider". Only react when the
+        # user actually touched this slider a moment ago.
+        if time.monotonic() > self._slider_touch_until.get(key, 0.0):
+            return
+        try:
+            val = float(self.sliders[key].get())
+        except (tk.TclError, ValueError, KeyError):
+            val = float(val_str)
+        self._slider_target_vals[key] = val
         self._syncing_slider = True
         try:
-            val = float(val_str)
             entry = self.entries[key]
             entry.delete(0, tk.END)
             entry.insert(0, f"{val:.4f}")
@@ -2637,9 +2662,38 @@ class PulsarClassifierApp:
             self._syncing_slider = False
 
     def _on_field_edited(self, key: str) -> None:
+        # <KeyRelease> also fires for Enter, Ctrl (Ctrl+R), Tab, Shift, arrows... Those don't edit the value,
+        # so they must not wipe the sample's source / ground truth.
+        if self.entries[key].get() == self._entry_text_cache.get(key, ""):
+            return
         self.current_actual_label = None
         self.current_source_note = "Manual Input"
         self._update_single_field_visuals(key)
+        self._schedule_auto_predict()
+
+    def _schedule_auto_predict(self) -> None:
+        if self._type_predict_after_id is not None:
+            try:
+                self.root.after_cancel(self._type_predict_after_id)
+            except Exception:
+                pass
+            self._type_predict_after_id = None
+
+        def _run_if_valid() -> None:
+            self._type_predict_after_id = None
+            if self.active_page != "classifier":
+                return
+            for k, _, _, _ in ALL_FEATURES:
+                txt = self.entries[k].get().strip()
+                if not txt or txt in ("-", "+", ".", "-.", "+."):
+                    return
+                try:
+                    float(txt)
+                except ValueError:
+                    return
+            self.predict(play_sound=False, log_history=False)
+
+        self._type_predict_after_id = self.root.after(220, _run_if_valid)
 
     def _update_single_field_visuals(self, key: str) -> None:
         idx = next(i for i, item in enumerate(ALL_FEATURES) if item[0] == key)
@@ -2648,6 +2702,7 @@ class PulsarClassifierApp:
         badge = self.z_badges[key]
         slider = self.sliders.get(key)
         raw = entry.get().strip()
+        self._entry_text_cache[key] = entry.get()
         t = THEMES[self.theme_name]
 
         if not raw:
@@ -2665,7 +2720,14 @@ class PulsarClassifierApp:
         if slider is not None and not self._syncing_slider:
             self._syncing_slider = True
             try:
-                slider.set(max(lo, min(hi, val)))
+                clamped = float(slider.cget("to")) if val > hi else (float(slider.cget("from")) if val < lo else val)
+                res = float(slider.cget("resolution"))
+                if res > 0:
+                    snapped = round(round((clamped - lo) / res) * res + lo, 4)
+                else:
+                    snapped = clamped
+                self._slider_target_vals[key] = snapped
+                slider.set(clamped)
             finally:
                 self._syncing_slider = False
 
@@ -2706,7 +2768,39 @@ class PulsarClassifierApp:
         self._refresh_all_field_visuals()
         self.current_actual_label = actual_label
         self.current_source_note = source_note
-        self.predict(play_sound=True, log_history=True)
+        self.last_prediction_summary = None
+
+        t = THEMES[self.theme_name]
+        self.result_border.configure(bg=t["card_border"])
+        for widget in (
+            self.result_box,
+            self.result_title.master,
+            self.result_title,
+            self.result_badge,
+            self.conf_row,
+            self.result_conf,
+            self.result_explain,
+            self.result_truth,
+        ):
+            widget.configure(bg=t["card_bg"])
+
+        src_label = f" ({source_note})" if source_note else ""
+        self.result_title.configure(
+            text=f"Values loaded{src_label} — Click 'Log & Ping' to classify",
+            fg=t["text"],
+        )
+        self.result_badge.configure(text="READY", fg=t["heading"], bg=t["plot_bg"])
+        self.result_conf.configure(
+            text="Values are filled in. Click 'Log & Ping' whenever you want to run and log the prediction.",
+            fg=t["subtext"],
+        )
+        if hasattr(self, "prob_bar_canvas"):
+            self.prob_bar_canvas.delete("all")
+            self.prob_bar_canvas.configure(bg=t["card_bg"])
+        self.result_explain.configure(text="")
+        self.result_truth.configure(text="")
+        self._redraw_telemetry_plots(values)
+        self.root.update_idletasks()
 
     def load_random_sample(self, target_filter: int | None = None) -> None:
         rows = self._ensure_dataset_loaded()
@@ -2855,6 +2949,8 @@ class PulsarClassifierApp:
 
     def clear_fields(self) -> None:
         t = THEMES[self.theme_name]
+        self._slider_target_vals.clear()
+        self._entry_text_cache.clear()
         for key, entry in self.entries.items():
             entry.delete(0, tk.END)
             entry.configure(bg=t["entry_bg"])
@@ -3028,6 +3124,39 @@ class PulsarClassifierApp:
                 actual_label=self.current_actual_label,
             )
 
+    def log_and_ping(self) -> None:
+        """Record the current prediction into Session Prediction Log and trigger beacon."""
+        self.predict(play_sound=False, log_history=False)
+        summary = self.last_prediction_summary
+        if summary is None:
+            return
+        pred_cls = 1 if "Class 1" in summary["title"] else 0
+        short_pred = "Pulsar (Class 1)" if pred_cls == 1 else "Non-Pulsar (Class 0)"
+        conf_str = f"{max(0.0, min(100.0, float(summary['conf'].split(':')[1].split('%')[0]))):.1f}%"
+        try:
+            # Extract primary confidence cleanly from probabilities
+            vals = summary["values"]
+            X_in = self._prepare_matrix(np.array([vals], dtype=float))
+            if hasattr(self.model, "predict_proba"):
+                probs = self.model.predict_proba(X_in)[0]
+                classes = list(getattr(self.model, "classes_", [0, 1]))
+                p1 = float(probs[classes.index(1)]) * 100.0 if 1 in classes else 0.0
+                p0 = float(probs[classes.index(0)]) * 100.0 if 0 in classes else 0.0
+                conf_str = f"{(p1 if pred_cls == 1 else p0):.1f}%"
+        except Exception:
+            pass
+
+        self._append_history(
+            source=summary["source"],
+            prediction=short_pred,
+            confidence=conf_str,
+            truth=summary["truth"] or summary["source"],
+            values=summary["values"],
+            actual_label=self.current_actual_label,
+            allow_duplicate=True,
+        )
+        self._play_pulsar_beacon(is_pulsar=(pred_cls == 1))
+
     def save_snapshot(self) -> None:
         if self.last_prediction_summary is None:
             self.predict(play_sound=False, log_history=False)
@@ -3038,41 +3167,129 @@ class PulsarClassifierApp:
         ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = self.base_dir / f"pulsar_snapshot_{ts_file}.txt"
 
+        is_pulsar = "Class 1" in s["title"]
+        verdict_simple = (
+            "PULSAR STAR (A real spinning neutron star sending out regular pulses)"
+            if is_pulsar
+            else "NON-PULSAR / RADIO NOISE (Likely everyday interference or background space static, not a pulsar)"
+        )
+        what_it_means = (
+            "In everyday terms, the model sees a signal pattern that looks like a spinning cosmic "
+            "lighthouse sweeping a radio beam past Earth."
+            if is_pulsar
+            else "In everyday terms, this signal behaves more like ordinary radio interference (RFI) "
+            "or background static rather than a genuine repeating pulsar beam."
+        )
+
+        plain_feature_guides = {
+            "Mean_IP": (
+                "Average Pulse Brightness",
+                "Measures the overall average level of the folded signal across one spin cycle.",
+            ),
+            "Std_IP": (
+                "Pulse Spread / Width",
+                "Shows how wide or spread out the signal values are around their average.",
+            ),
+            "Kurtosis_IP": (
+                "Pulse Peak Sharpness",
+                "Tells us whether the signal has a sharp, pointy spike (higher) or is flatter/broader (lower).",
+            ),
+            "Skewness_IP": (
+                "Pulse Lean / Asymmetry",
+                "Shows whether the signal leans or has a longer tail on one side rather than being balanced.",
+            ),
+            "Mean_DMSNR": (
+                "Average Signal-to-Noise Strength",
+                "Measures the average strength of the signal compared to background noise across dispersion settings.",
+            ),
+            "Std_DMSNR": (
+                "Signal-to-Noise Variation",
+                "Shows how much the signal strength jumps up and down across dispersion steps.",
+            ),
+            "Kurtosis_DMSNR": (
+                "Signal-to-Noise Spike Sharpness",
+                "Indicates whether there is a distinct peak in signal strength versus flat background noise.",
+            ),
+            "Skewness_DMSNR": (
+                "Signal-to-Noise Tail Stretch",
+                "Shows if high-strength readings stretch out into a long one-sided tail.",
+            ),
+        }
+
         stats = self._get_means_stds()
         lines = [
-            "====================================================================",
-            "  HTRU2 PULSAR STAR CLASSIFIER — CANDIDATE SIGNAL DIAGNOSTIC REPORT",
-            "====================================================================",
-            f"Timestamp : {s['timestamp']}",
-            f"Model     : {s['model']}",
-            f"Source    : {s['source']}",
-            "--------------------------------------------------------------------",
-            f"VERDICT   : {s['title']}",
-            f"CONFIDENCE: {s['conf']}",
+            "==========================================================================",
+            "  PULSAR SIGNAL SNAPSHOT — EASY-TO-UNDERSTAND REPORT FOR BEGINNERS",
+            "==========================================================================",
+            "",
+            "1. THE BOTTOM LINE (IN PLAIN ENGLISH)",
+            "--------------------------------------------------------------------------",
+            f"  What the AI found : {verdict_simple}",
+            f"  Confidence score  : {s['conf']}",
+            f"  What this means   : {what_it_means}",
         ]
-        if s["explain"]:
-            lines.append(f"EVIDENCE  : {s['explain']}")
         if s["truth"]:
-            lines.append(f"VALIDATION: {s['truth']}")
-        lines.append("--------------------------------------------------------------------")
-        lines.append("SIGNAL FEATURES & STANDARDIZED Z-SCORES:")
+            lines.append(f"  Check vs. Known   : {s['truth']}")
 
-        for idx, ((key, label_text, _, _), val) in enumerate(zip(ALL_FEATURES, s["values"])):
-            z_str = ""
+        lines.extend([
+            "",
+            "2. QUICK BACKGROUND FOR NEWCOMERS",
+            "--------------------------------------------------------------------------",
+            "  * What is a pulsar? A pulsar is a dense, fast-spinning star remnant that shoots",
+            "    beams of radio waves into space—like a lighthouse rotating in the dark.",
+            "  * What is noise (RFI)? Radio telescopes pick up lots of interference from",
+            "    satellites, radar, electronics, and space background that are NOT pulsars.",
+            "  * What does Confidence mean? It shows how strongly the AI model's decision is",
+            "    backed by similar examples from the dataset (closer to 100% = stronger match).",
+            "",
+            "3. THE 8 SIGNAL MEASUREMENTS EXPLAINED SIMPLY",
+            "--------------------------------------------------------------------------",
+        ])
+
+        for idx, ((key, tech_label, _, _), val) in enumerate(zip(ALL_FEATURES, s["values"])):
+            plain_name, plain_desc = plain_feature_guides.get(
+                key, (tech_label, "A measurement taken from the telescope signal.")
+            )
+            z_note = "Compared to typical signals: normal/average range."
+            z_suffix = ""
             if stats is not None:
                 means, stds = stats
                 z = (val - means[idx]) / stds[idx]
-                z_str = f"   (Z = {z:+.2f}σ)"
-            lines.append(f"  {idx + 1}. {label_text:<34} [{key:<14}] = {val:>10.4f}{z_str}")
+                z_suffix = f" [Z-score: {z:+.2f}σ]"
+                abs_z = abs(z)
+                if abs_z < 1.0:
+                    z_note = "Typical range (close to average for this dataset)."
+                elif abs_z < 2.0:
+                    direction = "higher" if z > 0 else "lower"
+                    z_note = f"Moderately {direction} than the typical average."
+                else:
+                    direction = "much higher" if z > 0 else "much lower"
+                    z_note = f"Standout value — {direction} than most signals in the dataset."
 
-        lines.append("====================================================================")
+            lines.extend([
+                f"  {idx + 1}. {plain_name} ({key}): {val:.4f}{z_suffix}",
+                f"     What it measures : {plain_desc}",
+                f"     How to read it   : {z_note}",
+                "",
+            ])
+
+        lines.extend([
+            "4. TECHNICAL DETAILS (FOR REFERENCE)",
+            "--------------------------------------------------------------------------",
+            f"  Created On : {s['timestamp']}",
+            f"  AI Model   : {s['model']}",
+            f"  Data Source: {s['source']}",
+        ])
+        if s["explain"]:
+            lines.append(f"  Neighbors  : {s['explain']}")
+        lines.append("==========================================================================")
 
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
         messagebox.showinfo(
-            "Snapshot Saved",
-            f"Candidate signal report exported to:\n{out_path.name}",
+            "Beginner-Friendly Snapshot Saved",
+            f"Easy-to-read report saved to:\n{out_path.name}",
         )
 
     def _show_inline_error(self, message: str) -> None:
@@ -3108,8 +3325,9 @@ class PulsarClassifierApp:
         truth: str,
         values: list[float],
         actual_label: int | None,
+        allow_duplicate: bool = False,
     ) -> None:
-        if self.history_records:
+        if not allow_duplicate and self.history_records:
             last = self.history_records[0]
             if last["values"] == values and last["source"] == source:
                 return
